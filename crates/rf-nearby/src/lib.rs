@@ -13,6 +13,7 @@
 mod discovery;
 mod identity;
 mod proto;
+mod sync;
 mod tailscale;
 mod tls;
 mod transfer;
@@ -29,6 +30,7 @@ const MAX_BEFORE_HELLO: usize = 16;
 
 use tokio::sync::oneshot;
 
+pub use sync::{DEFAULT_KEEP_VERSIONS, IGNORE_FILE, SyncFolder, SyncFolderStatus, SyncPhase, VERSIONS_DIR};
 pub use tailscale::DEFAULT_PORT as TAILSCALE_PORT;
 pub use transfer::PART;
 
@@ -189,6 +191,8 @@ pub trait NearbyListener: Send + Sync {
     fn status(&self, status: NetStatus);
     /// Status of Tailscale discovery changed (only called when [`Config::tailscale`] is enabled).
     fn tailscale_status(&self, _status: TailscaleStatus) {}
+    /// Status of one or more synchronized folders changed.
+    fn sync_changed(&self, _folders: Vec<SyncFolderStatus>) {}
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -239,6 +243,7 @@ impl Nearby {
             cancelled: Mutex::new(HashSet::new()),
             next: AtomicU64::new(1),
             discovery: Mutex::new(None),
+            sync: sync::SyncEngine::new(&dir),
             cfg: config,
             me,
             listener,
@@ -283,6 +288,7 @@ impl Nearby {
         if inner.cfg.tailscale {
             tailscale::start_loop(&rt, Arc::downgrade(&inner), tailscale_wake, TAILSCALE_PORT);
         }
+        sync::SyncEngine::start(&rt, Arc::downgrade(&inner));
         Ok(Arc::new(Nearby { inner, rt: Mutex::new(Some(rt)) }))
     }
 
@@ -496,6 +502,41 @@ impl Nearby {
         Ok(())
     }
 
+    /// Configured synchronized folders and their current status.
+    pub fn sync_folders(&self) -> Vec<SyncFolderStatus> {
+        self.inner.sync.statuses()
+    }
+
+    /// Adds or updates a synchronized folder (matched across paired trusted devices by `folder.id`) and starts watching and syncing it.
+    pub fn add_sync_folder(&self, folder: SyncFolder) -> Result<(), NearbyError> {
+        self.inner.sync.add_folder(folder, &self.inner)
+    }
+
+    /// Stops synchronizing `folder_id` and forgets its index state without deleting any user files on disk.
+    pub fn remove_sync_folder(&self, folder_id: String) -> Result<(), NearbyError> {
+        self.inner.sync.remove_folder(&folder_id, &self.inner)
+    }
+
+    /// Pauses or resumes a synchronized folder.
+    pub fn set_sync_paused(&self, folder_id: String, paused: bool) -> Result<(), NearbyError> {
+        self.inner.sync.set_paused(&folder_id, paused, &self.inner)
+    }
+
+    /// Triggers an immediate scan and sync pass for `folder_id` (or all active synced folders when `None`).
+    pub fn sync_now(&self, folder_id: Option<String>) {
+        self.inner.sync.sync_now(folder_id);
+    }
+
+    /// Reads the ignore patterns of `folder_id` (`.ferryignore`, or `.stignore` when `.ferryignore` has not been created yet).
+    pub fn read_sync_ignores(&self, folder_id: &str) -> Result<String, NearbyError> {
+        self.inner.sync.read_ignores(folder_id)
+    }
+
+    /// Writes `.ferryignore` inside `folder_id`'s root directory and triggers an immediate rescan.
+    pub fn write_sync_ignores(&self, folder_id: &str, content: &str) -> Result<(), NearbyError> {
+        self.inner.sync.write_ignores(folder_id, content, &self.inner)
+    }
+
     /// Stops a transfer (either side). Its end is still reported, with `cancelled`.
     pub fn cancel(&self, transfer: u64) {
         self.inner.cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer);
@@ -506,6 +547,7 @@ impl Nearby {
 
     /// Stops advertising, listening and every transfer. The handle is of no use afterwards.
     pub fn stop(&self) {
+        self.inner.sync.shutdown();
         if let Some(d) = self.inner.discovery.lock().unwrap_or_else(|e| e.into_inner()).take() {
             d.shutdown();
         }
@@ -590,6 +632,7 @@ pub(crate) struct Inner {
     cancelled: Mutex<HashSet<u64>>,
     next: AtomicU64,
     discovery: Mutex<Option<discovery::Discovery>>,
+    pub(crate) sync: sync::SyncEngine,
 }
 
 impl Inner {
@@ -636,6 +679,7 @@ impl Inner {
             log::warn!("nearby: cannot keep the trusted device: {e}");
         }
         self.notify_peers();
+        self.sync.wake();
     }
 
     fn peer_name(&self, id: &str) -> Option<String> {
@@ -740,8 +784,12 @@ impl Inner {
         if seen.id == self.me.id || seen.proto != proto::PROTOCOL {
             return;
         }
+        let trusted = self.trust.lock().unwrap_or_else(|e| e.into_inner()).is_trusted_id(&seen.id);
         self.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(seen.id.clone(), seen);
         self.notify_peers();
+        if trusted {
+            self.sync.wake();
+        }
     }
 
     pub(crate) fn peer_gone(&self, id: &str) {
@@ -754,8 +802,12 @@ impl Inner {
         if seen.id == self.me.id || seen.proto != proto::PROTOCOL {
             return;
         }
+        let trusted = self.trust.lock().unwrap_or_else(|e| e.into_inner()).is_trusted_id(&seen.id);
         self.tailscale_peers.lock().unwrap_or_else(|e| e.into_inner()).insert(seen.id.clone(), seen);
         self.notify_peers();
+        if trusted {
+            self.sync.wake();
+        }
     }
 
     pub(crate) fn set_tailscale_status(&self, status: TailscaleStatus) {
@@ -830,6 +882,7 @@ impl Inner {
         };
         if changed {
             self.notify_peers();
+            self.sync.wake();
         }
     }
 

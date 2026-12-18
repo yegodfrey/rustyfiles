@@ -291,6 +291,9 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
         Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
         Purpose::Probe => probe_serve(&inner, &conn, &mut ctl_send, &fp).await,
+        Purpose::Sync { folder_id, entries } => {
+            crate::sync::serve_sync(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, folder_id, entries).await
+        }
     }
 }
 

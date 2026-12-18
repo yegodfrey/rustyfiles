@@ -7807,6 +7807,7 @@ dependencies = [
  "blake3",
  "log",
  "mdns-sd",
+ "notify 8.2.2",
  "quinn",
  "rcgen",
  "ring",

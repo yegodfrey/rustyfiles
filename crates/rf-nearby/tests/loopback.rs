@@ -418,3 +418,128 @@ fn tailscale_probe_respects_visibility_pairs_and_sends_by_id() {
     assert!(ar.ok, "{ar:?}");
     assert_eq!(std::fs::read(b.inbox.path().join("ts.txt")).unwrap(), b"over tailscale");
 }
+
+#[test]
+fn bidirectional_folder_sync_propagates_edits_deletes_ignores_and_versions() {
+    let a = device("PC", true);
+    let b = device("Laptop", true);
+
+    // Pair PC and Laptop via Tailscale-style QUIC probe + 6-digit pairing confirmation.
+    b.nearby.set_visibility(Visibility::Everyone);
+    a.nearby.set_visibility(Visibility::Everyone);
+    a.nearby.probe_address(addr(&b)).unwrap();
+    b.nearby.probe_address(addr(&a)).unwrap();
+    for _ in 0..40 {
+        if !a.nearby.peers().is_empty() && !b.nearby.peers().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    a.nearby.pair(b.nearby.id()).unwrap();
+    let Ev::Code(_, code_b) = next(&b.events) else { panic!("B shows no code") };
+    let Ev::Code(_, code_a) = next(&a.events) else { panic!("A shows no code") };
+    assert_eq!(code_a, code_b);
+    a.nearby.confirm_pairing(b.nearby.id(), true);
+    b.nearby.confirm_pairing(a.nearby.id(), true);
+    assert!(matches!(next(&a.events), Ev::Paired(_, true)));
+    assert!(matches!(next(&b.events), Ev::Paired(_, true)));
+    b.nearby.set_visibility(Visibility::Trusted);
+    a.nearby.set_visibility(Visibility::Trusted);
+
+    // Two separate local folders (like C:\...\WTF on PC and D:\...\WTF on Laptop), each with its own machine-local Config.wtf.
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    std::fs::write(dir_a.path().join(".ferryignore"), "/Config.wtf\n").unwrap();
+    std::fs::write(dir_b.path().join(".ferryignore"), "/Config.wtf\n").unwrap();
+    std::fs::write(dir_a.path().join("Config.wtf"), "SET gxWindowedResolution \"3840x2160\"\n").unwrap();
+    std::fs::write(dir_b.path().join("Config.wtf"), "SET gxWindowedResolution \"1920x1080\"\n").unwrap();
+
+    let sv_a = dir_a.path().join("Account").join("567872268#1").join("SavedVariables");
+    let sv_b = dir_b.path().join("Account").join("567872268#1").join("SavedVariables");
+    std::fs::create_dir_all(&sv_a).unwrap();
+    std::fs::create_dir_all(&sv_b).unwrap();
+    std::fs::write(sv_a.join("Shared.lua"), "shared_v1").unwrap();
+    std::fs::write(sv_b.join("Shared.lua"), "shared_v1").unwrap();
+    std::fs::write(sv_a.join("FromPC.lua"), "pc_v1").unwrap();
+    std::fs::write(sv_b.join("FromLaptop.lua"), "laptop_v1").unwrap();
+
+    b.nearby
+        .add_sync_folder(rf_nearby::SyncFolder {
+            id: "forever-wtf".into(),
+            label: "WTF".into(),
+            path: dir_b.path().to_string_lossy().into(),
+            peers: Vec::new(),
+            keep_versions: 5,
+            paused: false,
+        })
+        .unwrap();
+    a.nearby
+        .add_sync_folder(rf_nearby::SyncFolder {
+            id: "forever-wtf".into(),
+            label: "WTF".into(),
+            path: dir_a.path().to_string_lossy().into(),
+            peers: Vec::new(),
+            keep_versions: 5,
+            paused: false,
+        })
+        .unwrap();
+
+    let wait_until = |cond: &dyn Fn() -> bool, msg: &str| {
+        for _ in 0..120 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out: {msg}");
+    };
+
+    // 1. Initial bidirectional merge: both sides get FromPC.lua + FromLaptop.lua, while Config.wtf stays strictly local!
+    wait_until(
+        &|| sv_b.join("FromPC.lua").is_file() && sv_a.join("FromLaptop.lua").is_file(),
+        "initial two-way sync did not converge",
+    );
+    assert_eq!(std::fs::read_to_string(sv_b.join("FromPC.lua")).unwrap(), "pc_v1");
+    assert_eq!(std::fs::read_to_string(sv_a.join("FromLaptop.lua")).unwrap(), "laptop_v1");
+    assert_eq!(std::fs::read_to_string(dir_a.path().join("Config.wtf")).unwrap(), "SET gxWindowedResolution \"3840x2160\"\n");
+    assert_eq!(std::fs::read_to_string(dir_b.path().join("Config.wtf")).unwrap(), "SET gxWindowedResolution \"1920x1080\"\n");
+
+    // 2. Edit FromPC.lua on PC -> propagates to Laptop and archives "pc_v1" under Laptop's .ferryversions/.
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(sv_a.join("FromPC.lua"), "pc_v2_updated").unwrap();
+    a.nearby.sync_now(Some("forever-wtf".into()));
+    wait_until(
+        &|| std::fs::read_to_string(sv_b.join("FromPC.lua")).ok().as_deref() == Some("pc_v2_updated"),
+        "edited file did not propagate to Laptop",
+    );
+    let ver_dir_b = dir_b
+        .path()
+        .join(rf_nearby::VERSIONS_DIR)
+        .join("Account")
+        .join("567872268#1")
+        .join("SavedVariables");
+    let archived_b: Vec<String> = std::fs::read_dir(&ver_dir_b)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert_eq!(archived_b, vec!["pc_v1"]);
+
+    // 3. Delete FromLaptop.lua on Laptop -> deletion tombstone propagates to PC (without resurrecting) and archives on PC.
+    std::fs::remove_file(sv_b.join("FromLaptop.lua")).unwrap();
+    b.nearby.sync_now(Some("forever-wtf".into()));
+    wait_until(&|| !sv_a.join("FromLaptop.lua").exists(), "deletion did not propagate to PC");
+    assert!(!sv_b.join("FromLaptop.lua").exists(), "deleted file must not resurrect on Laptop");
+    let ver_dir_a = dir_a
+        .path()
+        .join(rf_nearby::VERSIONS_DIR)
+        .join("Account")
+        .join("567872268#1")
+        .join("SavedVariables");
+    let archived_a: Vec<String> = std::fs::read_dir(&ver_dir_a)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert_eq!(archived_a, vec!["laptop_v1"]);
+}

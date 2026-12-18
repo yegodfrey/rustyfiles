@@ -60,7 +60,7 @@ on the control stream are **frames**: a 4-byte big-endian length, then that many
     { "path": "App.app/Contents/Frameworks/Lib", "size": 0, "dir": false, "link": "Versions/Current/Lib" } ] } }
 ```
 
-`purpose.kind` is `send` (with `items`), `pair`, `speed`, or `probe`. The server closes the connection when `proto` differs or when `id` does not
+`purpose.kind` is `send` (with `items`), `pair`, `speed`, `probe`, or `sync` (with `folder_id` and `entries`, accepted from paired trusted devices only for bidirectional folder synchronization). The server closes the connection when `proto` differs or when `id` does not
 match the client certificate.
 
 `items` lists every regular file, every **empty** folder (`dir: true`, `size: 0`) and every symbolic link (`link`: its target as

@@ -17,7 +17,10 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rf_nearby::{Config, EstimateSource, LinkKind, NearbyListener, NetStatus, Nearby, Offer, Peer, SpeedResult, TAILSCALE_PORT, TailscaleStatus, TransferResult, Visibility};
+use rf_nearby::{
+    Config, DEFAULT_KEEP_VERSIONS, EstimateSource, LinkKind, Nearby, NearbyListener, NetStatus, Offer, Peer, SpeedResult, SyncFolder,
+    SyncFolderStatus, SyncPhase, TAILSCALE_PORT, TailscaleStatus, TransferResult, Visibility,
+};
 
 use crate::fluent_menu::{Item, MenuIcon};
 use crate::settings::{self, FerryVisibility, Settings};
@@ -43,6 +46,7 @@ enum Ev {
     Visibility(Visibility),
     Status(NetStatus),
     TailscaleStatus(TailscaleStatus),
+    Sync(Vec<SyncFolderStatus>),
     /// A click on one of our toasts: its argument (`ferry:yes:<key>`, `ferry:no:<key>`, `ferry:show:<key>`, `ferry:open:<path>`).
     Toast(String),
     Speed(String, SpeedResult),
@@ -83,6 +87,9 @@ impl NearbyListener for Listener {
     }
     fn tailscale_status(&self, status: TailscaleStatus) {
         let _ = self.0.unbounded_send(Ev::TailscaleStatus(status));
+    }
+    fn sync_changed(&self, folders: Vec<SyncFolderStatus>) {
+        let _ = self.0.unbounded_send(Ev::Sync(folders));
     }
 }
 
@@ -126,6 +133,8 @@ pub struct Ferry {
     problem: Option<String>,
     /// Current Tailscale discovery state, for the Settings page.
     tailscale_status: TailscaleStatus,
+    /// Synchronized folders and their live state, for the Settings page.
+    sync_folders: Vec<SyncFolderStatus>,
     transfers: HashMap<u64, std::sync::mpsc::Sender<Step>>,
     /// The transfers coming in, with the name of the device they come from (for the toast when they arrive).
     incoming: HashMap<u64, String>,
@@ -227,6 +236,7 @@ fn start(w: Started, cx: &mut App) {
     f.started = Some(w);
     match Nearby::start(config, Arc::new(Listener(tx))) {
         Ok(n) => {
+            f.sync_folders = n.sync_folders();
             f.nearby = Some(n);
             f.problem = None;
             watch_link(cx);
@@ -244,6 +254,7 @@ fn stop(cx: &mut App) {
     f.peers.clear();
     f.problem = None;
     f.tailscale_status = TailscaleStatus::Disabled;
+    f.sync_folders.clear();
     f.questions.clear();
     for key in f.in_toast.drain() {
         rf_win::toast_post::remove(crate::installer::APP_ID, &key);
@@ -355,6 +366,10 @@ fn on_event(ev: Ev, cx: &mut App) {
         }
         Ev::TailscaleStatus(status) => {
             cx.global_mut::<Ferry>().tailscale_status = status;
+            cx.refresh_windows();
+        }
+        Ev::Sync(folders) => {
+            cx.global_mut::<Ferry>().sync_folders = folders;
             cx.refresh_windows();
         }
     }
@@ -858,6 +873,13 @@ pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
     if v.is_empty() {
         v.push(Item::action(t!("Yakında cihaz yok"), MenuIcon::Lucide(L::Wifi), |_, _| {}).enabled(false));
     }
+    if paths.len() == 1 && paths[0].is_dir() {
+        let dir = paths[0].clone();
+        v.push(Item::Separator);
+        v.push(Item::action(t!("Keep folder in sync…"), MenuIcon::Lucide(L::FolderSync), move |window, cx| {
+            prompt_add_sync_folder(dir.clone(), window, cx);
+        }));
+    }
     v.push(Item::Separator);
     v.push(Item::action(t!("Ferry ayarları…"), MenuIcon::Lucide(L::Settings), |_, cx| open_settings(cx)));
     v
@@ -897,9 +919,9 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if !on {
         return v;
     }
-    let (nearby, peers, problem, ts_status) = cx
+    let (nearby, peers, problem, ts_status, sync_folders) = cx
         .try_global::<Ferry>()
-        .map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone(), f.tailscale_status.clone()))
+        .map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone(), f.tailscale_status.clone(), f.sync_folders.clone()))
         .unwrap_or_default();
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Yakındaki cihazlar aranamıyor"), Some(problem.as_str()), div().into_any_element()));
@@ -1068,7 +1090,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         v.push(card(p, if peer.trusted { L::ShieldCheck } else { L::Monitor }, &peer.name, Some(desc.as_str()), control));
     }
 
-    let trusted = nearby.map(|n| n.trusted()).unwrap_or_default();
+    let trusted = nearby.as_ref().map(|n| n.trusted()).unwrap_or_default();
     if !trusted.is_empty() {
         v.push(section(p, t!("Güvenilir cihazlar")));
         for (i, peer) in trusted.iter().enumerate() {
@@ -1088,6 +1110,109 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }),
             ));
         }
+    }
+
+    v.push(section(p, t!("Synced folders")));
+    let has_sync = !sync_folders.is_empty();
+    v.push(card(
+        p,
+        L::FolderSync,
+        t!("Keep folders synchronized"),
+        Some(t!("Automatically synchronize chosen folders two-way with paired trusted devices over LAN or Tailscale. Overwritten files are backed up in .ferryversions.")),
+        h_flex()
+            .gap_2()
+            .children(has_sync.then(|| {
+                button("ferry-sync-all", p, t!("Sync now"), |_, cx| {
+                    if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+                        n.sync_now(None);
+                    }
+                })
+            }))
+            .child(button("ferry-sync-add", p, t!("Klasör ekle…"), |window, cx| {
+                let handle = window.window_handle();
+                let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+                let title = t!("Choose a folder to keep synchronized");
+                rf_win::sta::run(move |owner| {
+                    let _ = tx.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::Folder));
+                });
+                cx.spawn(async move |cx| {
+                    if let Ok(Some(path)) = rx.await {
+                        let _ = cx.update(|cx| {
+                            let _ = handle.update(cx, |_, window, cx| prompt_add_sync_folder(path, window, cx));
+                        });
+                    }
+                })
+                .detach();
+            }))
+            .into_any_element(),
+    ));
+    if has_sync && !s.run_in_background {
+        v.push(card(
+            p,
+            L::TriangleAlert,
+            t!("Background mode is off"),
+            Some(t!("Turn on running in the background so folders continue syncing after you close the rustyfiles window.")),
+            button("ferry-sync-bg", p, t!("Turn on"), |_, cx| settings::update(cx, |s| s.run_in_background = true)),
+        ));
+    }
+    for (i, st) in sync_folders.iter().enumerate() {
+        let title = if st.folder.display_name() == st.folder.id {
+            st.folder.id.clone()
+        } else {
+            format!("{} ({})", st.folder.display_name(), st.folder.id)
+        };
+        let status_word = match &st.phase {
+            SyncPhase::Idle => t!("Güncel").to_string(),
+            SyncPhase::Scanning => t!("Scanning…").to_string(),
+            SyncPhase::Syncing { peer_name } => format!("{} ({peer_name})", t!("Syncing…")),
+            SyncPhase::Paused => t!("Duraklatıldı").to_string(),
+            SyncPhase::Error { message } => format!("{}: {message}", t!("Sync error")),
+        };
+        let detail = format!(
+            "{} · {status_word} · {} ({})",
+            st.folder.path,
+            st.local_files,
+            rf_core::format::size(st.local_bytes),
+        );
+        let fid_run = st.folder.id.clone();
+        let fid_ig = st.folder.id.clone();
+        let label_ig = st.folder.display_name().to_string();
+        let fid_pause = st.folder.id.clone();
+        let paused = st.folder.paused;
+        let fid_rm = st.folder.id.clone();
+        let controls = h_flex()
+            .gap_2()
+            .children((!paused).then(|| {
+                button(("ferry-sync-now", i), p, t!("Sync now"), move |_, cx| {
+                    if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+                        n.sync_now(Some(fid_run.clone()));
+                    }
+                })
+            }))
+            .child(button(("ferry-sync-ignore", i), p, t!("Ignore…"), move |window, cx| {
+                prompt_edit_ignores(fid_ig.clone(), label_ig.clone(), window, cx);
+            }))
+            .child(button(("ferry-sync-pause", i), p, if paused { t!("Devam et") } else { t!("Duraklat") }, move |_, cx| {
+                if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+                    if let Err(e) = n.set_sync_paused(fid_pause.clone(), !paused) {
+                        log::warn!("ferry: cannot pause/resume folder: {e}");
+                    }
+                    cx.global_mut::<Ferry>().sync_folders = n.sync_folders();
+                    cx.refresh_windows();
+                }
+            }))
+            .child(button(("ferry-sync-remove", i), p, t!("Kaldır"), move |_, cx| {
+                if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+                    if let Err(e) = n.remove_sync_folder(fid_rm.clone()) {
+                        log::warn!("ferry: cannot remove synced folder: {e}");
+                    }
+                    cx.global_mut::<Ferry>().sync_folders = n.sync_folders();
+                    cx.refresh_windows();
+                }
+            }))
+            .into_any_element();
+        let icon = if matches!(st.phase, SyncPhase::Error { .. }) { L::TriangleAlert } else { L::FolderSync };
+        v.push(card(p, icon, &title, Some(detail.as_str()), controls));
     }
     v
 }
@@ -1236,6 +1361,90 @@ fn pair(peer_id: String, cx: &mut App) {
     }
 }
 
+fn suggest_sync_id(path: &std::path::Path) -> String {
+    let slug = |s: &str| -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+            } else if (c == '-' || c == '_' || c == ' ') && !out.ends_with('-') && !out.is_empty() {
+                out.push('-');
+            }
+        }
+        out.trim_matches('-').to_string()
+    };
+    let name = path.file_name().map(|n| slug(&n.to_string_lossy())).unwrap_or_default();
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| slug(&n.to_string_lossy()))
+        .unwrap_or_default();
+    if !parent.is_empty() && !name.is_empty() && !matches!(parent.as_str(), "users" | "program-files" | "documents") {
+        format!("{parent}-{name}")
+    } else if !name.is_empty() {
+        name
+    } else {
+        "shared-folder".into()
+    }
+}
+
+fn prompt_add_sync_folder(path: PathBuf, window: &mut Window, cx: &mut App) {
+    let suggested = suggest_sync_id(&path);
+    let label = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| suggested.clone());
+    let path_str = path.to_string_lossy().into_owned();
+    let msg = format!(
+        "{}\n{}",
+        path_str,
+        t!("Paired trusted devices that add a folder with this shared Folder ID keep their files synchronized automatically over LAN and Tailscale.")
+    );
+    let ok = crate::prompt::Button::new(t!("Ekle"), crate::prompt::Kind::Primary, move |text, _, cx| {
+        let id = text.unwrap_or_default().trim().to_string();
+        if id.is_empty() {
+            return Err(t!("Folder ID cannot be empty.").to_string());
+        }
+        if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+            n.add_sync_folder(SyncFolder {
+                id,
+                label: label.clone(),
+                path: path_str.clone(),
+                peers: Vec::new(),
+                keep_versions: DEFAULT_KEEP_VERSIONS,
+                paused: false,
+            })
+            .map_err(|e| e.to_string())?;
+            cx.global_mut::<Ferry>().sync_folders = n.sync_folders();
+            cx.refresh_windows();
+        }
+        Ok(())
+    });
+    crate::prompt::show(t!("Keep folder in sync"), Some(msg), Some((suggested, "forever-wtf".into())), vec![ok, crate::prompt::Button::cancel()], window, cx);
+}
+
+fn prompt_edit_ignores(folder_id: String, label: String, window: &mut Window, cx: &mut App) {
+    let current = cx
+        .try_global::<Ferry>()
+        .and_then(|f| f.nearby.as_ref())
+        .and_then(|n| n.read_sync_ignores(&folder_id).ok())
+        .unwrap_or_default();
+    let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
+        let content = text.unwrap_or_default();
+        if let Some(n) = cx.global::<Ferry>().nearby.clone() {
+            n.write_sync_ignores(&folder_id, &content).map_err(|e| e.to_string())?;
+            cx.global_mut::<Ferry>().sync_folders = n.sync_folders();
+            cx.refresh_windows();
+        }
+        Ok(())
+    });
+    crate::prompt::show_multiline(
+        format!("{}: {label}", t!("Ignore patterns")),
+        Some(t!("One pattern per line (saved to .ferryignore). Use /Name to match at the folder root (for example /Config.wtf), *.ext for extensions, or Name/ for directories.").to_string()),
+        Some((current, "/Config.wtf\n*.tmp".into())),
+        vec![ok, crate::prompt::Button::cancel()],
+        window,
+        cx,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's own `test` attribute would come in with it)
@@ -1281,5 +1490,13 @@ mod tests {
             assert_ne!(failure_text(Some(reason)), reason, "{reason}");
         }
         assert_eq!(failure_text(Some("something new")), "something new");
+    }
+
+    #[test]
+    fn suggested_sync_folder_id_matches_across_different_install_drives() {
+        let pc = std::path::Path::new(r"C:\Program Files\World of Warcraft\_forever_\WTF");
+        let laptop = std::path::Path::new(r"D:\World of Warcraft\_forever_\WTF");
+        assert_eq!(super::suggest_sync_id(pc), "forever-wtf");
+        assert_eq!(super::suggest_sync_id(laptop), "forever-wtf");
     }
 }

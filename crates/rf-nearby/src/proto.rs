@@ -29,6 +29,8 @@ pub enum Purpose {
     Speed,
     /// Discovery over networks without multicast (Tailscale): returns the peer's public info without touching disk or asking the user.
     Probe,
+    /// Bidirectional folder synchronization between paired trusted devices (`sync.rs`).
+    Sync { folder_id: String, entries: Vec<SyncWireEntry> },
 }
 
 /// One entry of an offer: a file, a folder that must exist even when empty, or a symbolic link. `path` is relative, with `/` between
@@ -109,6 +111,43 @@ pub struct ProbeReply {
     pub vis: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+/// One indexed path in a synchronized folder (`Purpose::Sync`): a regular file, an empty directory, or a deletion tombstone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncWireEntry {
+    pub path: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub dir: bool,
+    pub size: u64,
+    pub mtime: i64,
+    #[serde(default)]
+    pub hash: String,
+    pub version: std::collections::BTreeMap<String, u64>,
+    pub modified_by: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncReply {
+    pub accept: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<SyncWireEntry>,
+    #[serde(default)]
+    pub want: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncWant {
+    pub want: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncFileHeader {
+    pub path: String,
 }
 
 pub async fn write_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) -> anyhow::Result<()> {
